@@ -96,13 +96,31 @@ private func matchPhoneNumbers(_ lhs: String, _ rhs: String) -> Bool {
 func matchingCloudContacts(postbox: Postbox, contacts: [MatchingDeviceContact]) -> Signal<[(String, TelegramUser)], NoError> {
     return postbox.transaction { transaction -> [(String, TelegramUser)] in
         var result: [(String, TelegramUser)] = []
-        outer: for peerId in transaction.getContactPeerIds() {
+        let contactPeerIds = transaction.getContactPeerIds()
+        var eligiblePeerIds = contactPeerIds
+        
+        // Include one-to-one chats from the root chat list that are not contacts.
+        // This allows Siri matching by Telegram app-specific peer id URL for
+        // already-open chats (e.g. bots) that are not in Telegram contacts.
+        for peerId in transaction.chatListGetAllPeerIds(groupId: .root) {
+            if contactPeerIds.contains(peerId) {
+                continue
+            }
+            if peerId.namespace != Namespaces.Peer.CloudUser {
+                continue
+            }
+            if let user = transaction.getPeer(peerId) as? TelegramUser, !user.isDeleted {
+                eligiblePeerIds.insert(peerId)
+            }
+        }
+        
+        outer: for peerId in eligiblePeerIds {
             if let peer = transaction.getPeer(peerId) as? TelegramUser {
                 for contact in contacts {
                     if let contactPeerId = contact.peerId, contactPeerId == peerId {
                         result.append((contact.stableId, peer))
                         continue outer
-                    } else if let peerPhoneNumber = peer.phone {
+                    } else if contactPeerIds.contains(peerId), let peerPhoneNumber = peer.phone {
                         for contactPhoneNumber in contact.phoneNumbers {
                             if matchPhoneNumbers(contactPhoneNumber, peerPhoneNumber) {
                                 result.append((contact.stableId, peer))
