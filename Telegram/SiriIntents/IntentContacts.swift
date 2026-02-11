@@ -102,14 +102,15 @@ func matchingCloudContacts(postbox: Postbox, contacts: [MatchingDeviceContact]) 
         // Include one-to-one chats from the root chat list that are not contacts.
         // This allows Siri matching by Telegram app-specific peer id URL for
         // already-open chats (e.g. bots) that are not in Telegram contacts.
-        for peerId in transaction.chatListGetAllPeerIds(groupId: .root) {
+        for chatPeer in transaction.getChatListPeers(groupId: .root, filterPredicate: nil, additionalFilter: nil) {
+            let peerId = chatPeer.id
             if contactPeerIds.contains(peerId) {
                 continue
             }
             if peerId.namespace != Namespaces.Peer.CloudUser {
                 continue
             }
-            if let user = transaction.getPeer(peerId) as? TelegramUser, !user.isDeleted {
+            if let user = chatPeer as? TelegramUser, !user.isDeleted {
                 eligiblePeerIds.insert(peerId)
             }
         }
