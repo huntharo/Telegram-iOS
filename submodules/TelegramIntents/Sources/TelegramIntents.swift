@@ -176,7 +176,7 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                 var nameComponents = PersonNameComponents()
                 
                 if let peer = peer as? TelegramUser {
-                    if peer.flags.contains(.isSupport) {
+                    if peer.botInfo != nil || peer.flags.contains(.isSupport) {
                         continue
                     }
                     
