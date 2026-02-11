@@ -1,5 +1,6 @@
 import Foundation
 import Intents
+import os.log
 import TelegramCore
 import Postbox
 import SwiftSignalKit
@@ -50,6 +51,11 @@ private func applicationSettings(accountManager: AccountManager<TelegramAccountM
 
 enum IntentHandlingError {
     case generic
+}
+
+private func siriLog(_ message: String) {
+    os_log("%{public}@", log: .default, type: .error, "[SiriIntents] \(message)")
+    NSLog("[SiriIntents] %@", message)
 }
 
 @available(iOSApplicationExtension 10.0, iOS 10.0, *)
@@ -370,9 +376,16 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     
     @available(iOSApplicationExtension 11.0, iOS 11.0, *)
     public func resolveRecipients(for intent: INSendMessageIntent, with completion: @escaping ([INSendMessageRecipientResolutionResult]) -> Void) {
+        if let conversationIdentifier = intent.conversationIdentifier {
+            siriLog("resolveRecipients conversationIdentifier=\(conversationIdentifier)")
+        } else {
+            siriLog("resolveRecipients conversationIdentifier=<nil>")
+        }
+        
         if let appGroupUrl = self.appGroupUrl {
             let rootPath = rootPathForBasePath(appGroupUrl.path)
             if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
+                siriLog("resolveRecipients skipped because app is locked")
                 completion([INSendMessageRecipientResolutionResult.notRequired()])
                 return
             }
@@ -391,6 +404,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         }()
         
         if let peerId = conversationPeerId {
+            siriLog("resolveRecipients using conversation peer id \(peerId)")
             let account = self.accountPromise.get()
             
             let signal = account
@@ -414,15 +428,20 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             self.resolvePersonsDisposable.set((signal
             |> deliverOnMainQueue).start(next: { person in
                 if let person = person {
+                    siriLog("resolveRecipients conversation peer resolved successfully")
                     completion([INSendMessageRecipientResolutionResult.success(with: person)])
                 } else {
+                    siriLog("resolveRecipients conversation peer missing, needsValue")
                     completion([INSendMessageRecipientResolutionResult.needsValue()])
                 }
             }, error: { error in
+                siriLog("resolveRecipients conversation peer error")
                 completion([INSendMessageRecipientResolutionResult.unsupported(forReason: .noAccount)])
             }))
         } else {
+            siriLog("resolveRecipients falling back to contacts-based resolution")
             guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
+                siriLog("resolveRecipients contact fallback skipped, contacts not authorized")
                 completion([INSendMessageRecipientResolutionResult.notRequired()])
                 return
             }
@@ -472,9 +491,11 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
     }
     
     public func handle(intent: INSendMessageIntent, completion: @escaping (INSendMessageIntentResponse) -> Void) {
+        siriLog("handle INSendMessageIntent start recipientsCount=\(intent.recipients?.count ?? 0)")
         if let appGroupUrl = self.appGroupUrl {
             let rootPath = rootPathForBasePath(appGroupUrl.path)
             if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
+                siriLog("handle failed because app is locked")
                 let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
                 let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
                 completion(response)
@@ -487,23 +508,29 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         |> take(1)
         |> mapToSignal { account -> Signal<Void, IntentHandlingError> in
             guard let account = account else {
+                siriLog("handle failed because no account")
                 return .fail(.generic)
             }
             guard let recipient = intent.recipients?.first, let customIdentifier = recipient.customIdentifier, customIdentifier.hasPrefix("tg") else {
+                siriLog("handle failed because recipient customIdentifier missing/invalid")
                 return .fail(.generic)
             }
             
             guard let peerIdValue = Int64(String(customIdentifier[customIdentifier.index(customIdentifier.startIndex, offsetBy: 2)...])) else {
+                siriLog("handle failed because peerId parse failed from customIdentifier=\(customIdentifier)")
                 return .fail(.generic)
             }
             
             let peerId = PeerId(peerIdValue)
             if peerId.namespace == Namespaces.Peer.SecretChat {
+                siriLog("handle failed because secret chat namespace")
                 return .fail(.generic)
             }
             if peerId.namespace != Namespaces.Peer.CloudUser && peerId.namespace != Namespaces.Peer.CloudGroup && peerId.namespace != Namespaces.Peer.CloudChannel {
+                siriLog("handle failed because unsupported namespace \(peerId.namespace)")
                 return .fail(.generic)
             }
+            siriLog("handle sending message peerId=\(peerId.toInt64()) namespace=\(peerId.namespace)")
             
             account.shouldBeServiceTaskMaster.set(.single(.now))
             return standaloneSendMessage(account: account, peerId: peerId, text: intent.content ?? "", attributes: [], media: nil, replyToMessageId: nil)
@@ -518,10 +545,12 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             }
         }
         |> deliverOnMainQueue).start(error: { _ in
+            siriLog("handle INSendMessageIntent completed with failure")
             let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
             let response = INSendMessageIntentResponse(code: .failureRequiringAppLaunch, userActivity: userActivity)
             completion(response)
         }, completed: {
+            siriLog("handle INSendMessageIntent completed with success")
             let userActivity = NSUserActivity(activityType: NSStringFromClass(INSendMessageIntent.self))
             let response = INSendMessageIntentResponse(code: .success, userActivity: userActivity)
             completion(response)

@@ -1,6 +1,7 @@
 import Foundation
 import UIKit
 import Intents
+import os.log
 import Display
 import Postbox
 import TelegramCore
@@ -55,10 +56,25 @@ public enum SendMessageIntentSubject: CaseIterable {
     }
 }
 
+private func sendMessageIntentContextString(_ context: SendMessageIntentContext) -> String {
+    switch context {
+        case .chat:
+            return "chat"
+        case .share:
+            return "share"
+    }
+}
+
+private func intentsLog(_ message: String) {
+    os_log("%{public}@", log: .default, type: .error, "[TelegramIntents] \(message)")
+    NSLog("[TelegramIntents] %@", message)
+}
+
 public func donateSendMessageIntent(account: Account, sharedContext: SharedAccountContext, intentContext: SendMessageIntentContext, peerIds: [PeerId]) {
     if #available(iOSApplicationExtension 13.2, iOS 13.2, *) {
         let additionalRecentGroupsLimit = 20
         let additionalRecentChatsScanCount = 200
+        intentsLog("donateSendMessageIntent start context=\(sendMessageIntentContextString(intentContext)) inputCount=\(peerIds.count) inputPreview=\(Array(peerIds.prefix(10)).map { $0.toInt64() })")
         
         let _ = (sharedContext.accountManager.transaction { transaction -> Bool in
             if case .none = transaction.getAccessChallengeData() {
@@ -74,9 +90,11 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                 |> mapToSignal { sharedData -> Signal<[(Peer, SendMessageIntentSubject)], NoError> in
                     let settings = sharedData.entries[ApplicationSpecificSharedDataKeys.intentsSettings]?.get(IntentsSettings.self) ?? IntentsSettings.defaultSettings
                     if let accountId = settings.account, accountId != account.peerId {
+                        intentsLog("donation skipped: different selected account")
                         return .single([])
                     }
                     if case .chat = intentContext, settings.onlyShared {
+                        intentsLog("donation skipped: onlyShared enabled for chat context")
                         return .single([])
                     }
                     
@@ -120,14 +138,17 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                                 }
                             }
                             
+                            intentsLog("resolvedPeerIds with recent groups: base=\(peerIds.count) addedGroups=\(addedGroupCount) total=\(result.count)")
                             return result
                         }
                     } else {
+                        intentsLog("resolvedPeerIds without groups: total=\(peerIds.count)")
                         resolvedPeerIds = .single(peerIds)
                     }
                     
                     return resolvedPeerIds
                     |> mapToSignal { resolvedPeerIds -> Signal<[(Peer, SendMessageIntentSubject)], NoError> in
+                        intentsLog("classifying resolvedPeerIds count=\(resolvedPeerIds.count) preview=\(Array(resolvedPeerIds.prefix(20)).map { $0.toInt64() })")
                         return TelegramEngine(account: account).data.get(
                             EngineDataMap(resolvedPeerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init)),
                             EngineDataMap(resolvedPeerIds.map(TelegramEngine.EngineData.Item.Peer.IsContact.init)),
@@ -135,6 +156,10 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                         )
                         |> map { peerMap, isContactMap, chatListGroupMap -> [(Peer, SendMessageIntentSubject)] in
                             var peers: [(Peer, SendMessageIntentSubject)] = []
+                            var contactsCount = 0
+                            var privateChatsCount = 0
+                            var groupsCount = 0
+                            var savedMessagesCount = 0
                             for peerId in resolvedPeerIds {
                                 if peerId.namespace != Namespaces.Peer.SecretChat, let maybePeer = peerMap[peerId], let peer = maybePeer {
                                     var subject: SendMessageIntentSubject?
@@ -148,28 +173,33 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                                                 continue
                                             }
                                             subject = .savedMessages
+                                            savedMessagesCount += 1
                                         } else if let isContact = isContactMap[peerId], isContact {
                                             if !settings.contacts {
                                                 continue
                                             }
                                             subject = .contact
+                                            contactsCount += 1
                                         } else {
                                             if !settings.privateChats {
                                                 continue
                                             }
                                             subject = .privateChat
+                                            privateChatsCount += 1
                                         }
                                     } else if peerId.namespace == Namespaces.Peer.CloudGroup {
                                         if !settings.groups {
                                             continue
                                         }
                                         subject = .group
+                                        groupsCount += 1
                                     } else if case let .channel(peer) = peer {
                                         if case .group = peer.info {
                                             if !settings.groups {
                                                 continue
                                             }
                                             subject = .group
+                                            groupsCount += 1
                                         } else {
                                             continue
                                         }
@@ -182,6 +212,7 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                                     }
                                 }
                             }
+                            intentsLog("classified candidates total=\(peers.count) saved=\(savedMessagesCount) contacts=\(contactsCount) private=\(privateChatsCount) groups=\(groupsCount)")
                             return peers
                         }
                     }
@@ -216,19 +247,22 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                     return combineLatest(signals)
                 }
             } else {
+                intentsLog("donation skipped: account locked")
                 return .single([])
             }
         }
         |> deliverOnMainQueue).start(next: { peers in
             let presentationData = sharedContext.currentPresentationData.with { $0 }
+            intentsLog("donation pass donatingCount=\(peers.count)")
             
-            for (peer, _, avatarImage) in peers {
+            for (peer, subject, avatarImage) in peers {
                 let recipientHandle = INPersonHandle(value: "tg\(peer.id.toInt64())", type: .unknown)
                 let displayTitle: String
                 var nameComponents = PersonNameComponents()
                 
                 if let peer = peer as? TelegramUser {
                     if peer.botInfo != nil || peer.flags.contains(.isSupport) {
+                        intentsLog("donation skipped peerId=\(peer.id.toInt64()) reason=bot_or_support subject=\(subject.toString())")
                         continue
                     }
                     
@@ -251,14 +285,20 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                 }
                 
                 let recipient = INPerson(personHandle: recipientHandle, nameComponents: nameComponents, displayName: displayTitle, image: personImage, contactIdentifier: nil, customIdentifier: "tg\(peer.id.toInt64())")
-               
-                let intent = INSendMessageIntent(recipients: [recipient], content: nil, speakableGroupName: INSpeakableString(spokenPhrase: displayTitle), conversationIdentifier: "tg\(peer.id.toInt64())", serviceName: nil, sender: nil)
+                let conversationIdentifier = "tg\(peer.id.toInt64())"
+                let groupIdentifier = "sendMessage_\(peer.id.toInt64())"
+                intentsLog("donating intent subject=\(subject.toString()) peerId=\(peer.id.toInt64()) conversationIdentifier=\(conversationIdentifier) groupIdentifier=\(groupIdentifier) title=\(displayTitle)")
+                
+                let intent = INSendMessageIntent(recipients: [recipient], content: nil, speakableGroupName: INSpeakableString(spokenPhrase: displayTitle), conversationIdentifier: conversationIdentifier, serviceName: nil, sender: nil)
                 let interaction = INInteraction(intent: intent, response: nil)
                 interaction.direction = .outgoing
-                interaction.groupIdentifier = "sendMessage_\(peer.id.toInt64())"
+                interaction.identifier = groupIdentifier
+                interaction.groupIdentifier = groupIdentifier
                 interaction.donate { error in
                     if let error = error {
-                        print(error)
+                        intentsLog("donation error peerId=\(peer.id.toInt64()) subject=\(subject.toString()) error=\(error.localizedDescription)")
+                    } else {
+                        intentsLog("donation success peerId=\(peer.id.toInt64()) subject=\(subject.toString())")
                     }
                 }
             }
