@@ -18,7 +18,7 @@ struct MatchingDeviceContact {
     let firstName: String
     let lastName: String
     let phoneNumbers: [String]
-    let peerId: PeerId?
+    let peerIds: [PeerId]
 }
 
 enum IntentContactsError {
@@ -28,15 +28,50 @@ enum IntentContactsError {
 private let phonebookUsernamePathPrefix = "@id"
 private let phonebookUsernamePrefix = "https://t.me/" + phonebookUsernamePathPrefix
 
-private func parseAppSpecificContactReference(_ value: String) -> PeerId? {
+private func parseAppSpecificContactReference(_ value: String) -> [PeerId] {
     if !value.hasPrefix(phonebookUsernamePrefix) {
-        return nil
+        return []
     }
     let idString = String(value[value.index(value.startIndex, offsetBy: phonebookUsernamePrefix.count)...])
-    if let id = Int64(idString) {
-        return PeerId(namespace: Namespaces.Peer.CloudUser, id: PeerId.Id._internalFromInt64Value(id))
+    guard let rawValue = Int64(idString) else {
+        return []
     }
-    return nil
+    
+    var result: [PeerId] = []
+    var seen = Set<PeerId>()
+    
+    let addPeerId: (PeerId) -> Void = { peerId in
+        if seen.insert(peerId).inserted {
+            result.append(peerId)
+        }
+    }
+    
+    // Bot API channel/supergroup ids are formatted as -100<channelId>.
+    if idString.hasPrefix("-100"), let channelId = Int64(idString.dropFirst(4)), channelId > 0 {
+        addPeerId(PeerId(namespace: Namespaces.Peer.CloudChannel, id: PeerId.Id._internalFromInt64Value(channelId)))
+        return result
+    }
+    
+    // Bot API basic group ids are negative.
+    if rawValue < 0 {
+        addPeerId(PeerId(namespace: Namespaces.Peer.CloudGroup, id: PeerId.Id._internalFromInt64Value(-rawValue)))
+        return result
+    }
+    
+    // Accept fully encoded PeerId Int64 values.
+    let decodedPeerId = PeerId(rawValue)
+    if decodedPeerId.namespace == Namespaces.Peer.CloudUser || decodedPeerId.namespace == Namespaces.Peer.CloudGroup || decodedPeerId.namespace == Namespaces.Peer.CloudChannel {
+        addPeerId(decodedPeerId)
+    }
+    
+    // Legacy @id links only encode the raw id component, so allow group/channel
+    // variants in addition to the user variant for disambiguation.
+    let legacyId = PeerId.Id._internalFromInt64Value(rawValue)
+    addPeerId(PeerId(namespace: Namespaces.Peer.CloudUser, id: legacyId))
+    addPeerId(PeerId(namespace: Namespaces.Peer.CloudGroup, id: legacyId))
+    addPeerId(PeerId(namespace: Namespaces.Peer.CloudChannel, id: legacyId))
+    
+    return result
 }
 
 private func cleanPhoneNumber(_ text: String) -> String {
@@ -72,14 +107,19 @@ func matchingDeviceContacts(stableIds: [String]) -> Signal<[MatchingDeviceContac
             }
         })
         
-        var contactPeerId: PeerId?
+        var contactPeerIds: [PeerId] = []
+        var contactPeerIdSet = Set<PeerId>()
         for address in contact.urlAddresses {
-            if address.label == "Telegram", let peerId = parseAppSpecificContactReference(address.value as String) {
-                contactPeerId = peerId
+            if address.label == "Telegram" {
+                for peerId in parseAppSpecificContactReference(address.value as String) {
+                    if contactPeerIdSet.insert(peerId).inserted {
+                        contactPeerIds.append(peerId)
+                    }
+                }
             }
         }
         
-        return MatchingDeviceContact(stableId: contact.identifier, firstName: contact.givenName, lastName: contact.familyName, phoneNumbers: phoneNumbers, peerId: contactPeerId)
+        return MatchingDeviceContact(stableId: contact.identifier, firstName: contact.givenName, lastName: contact.familyName, phoneNumbers: phoneNumbers, peerIds: contactPeerIds)
     }))
 }
 
@@ -93,38 +133,38 @@ private func matchPhoneNumbers(_ lhs: String, _ rhs: String) -> Bool {
     }
 }
 
-func matchingCloudContacts(postbox: Postbox, contacts: [MatchingDeviceContact]) -> Signal<[(String, TelegramUser)], NoError> {
-    return postbox.transaction { transaction -> [(String, TelegramUser)] in
-        var result: [(String, TelegramUser)] = []
-        let contactPeerIds = transaction.getContactPeerIds()
+func matchingCloudContacts(postbox: Postbox, contacts: [MatchingDeviceContact], allowedNamespaces: Set<PeerId.Namespace>) -> Signal<[(String, Peer)], NoError> {
+    return postbox.transaction { transaction -> [(String, Peer)] in
+        var result: [(String, Peer)] = []
+        let contactPeerIds = Set(transaction.getContactPeerIds().filter { allowedNamespaces.contains($0.namespace) })
         var eligiblePeerIds = contactPeerIds
         
-        // Include one-to-one chats from the root chat list that are not contacts.
+        // Include open root chat peers that are not contacts.
         // This allows Siri matching by Telegram app-specific peer id URL for
-        // already-open chats (e.g. bots) that are not in Telegram contacts.
+        // peers already present in chat list (e.g. bots, groups).
         for chatPeer in transaction.getChatListPeers(groupId: .root, filterPredicate: nil, additionalFilter: nil) {
             let peerId = chatPeer.id
             if contactPeerIds.contains(peerId) {
                 continue
             }
-            if peerId.namespace != Namespaces.Peer.CloudUser {
+            if !allowedNamespaces.contains(peerId.namespace) {
                 continue
             }
-            if let user = chatPeer as? TelegramUser, !user.isDeleted {
+            if !chatPeer.isDeleted {
                 eligiblePeerIds.insert(peerId)
             }
         }
         
         outer: for peerId in eligiblePeerIds {
-            if let peer = transaction.getPeer(peerId) as? TelegramUser {
+            if let peer = transaction.getPeer(peerId) {
                 for contact in contacts {
-                    if let contactPeerId = contact.peerId, contactPeerId == peerId {
+                    if contact.peerIds.contains(peerId) {
                         result.append((contact.stableId, peer))
                         continue outer
-                    } else if contactPeerIds.contains(peerId), let peerPhoneNumber = peer.phone {
+                    } else if let user = peer as? TelegramUser, contactPeerIds.contains(peerId), let peerPhoneNumber = user.phone {
                         for contactPhoneNumber in contact.phoneNumbers {
                             if matchPhoneNumbers(contactPhoneNumber, peerPhoneNumber) {
-                                result.append((contact.stableId, peer))
+                                result.append((contact.stableId, user))
                                 continue outer
                             }
                         }

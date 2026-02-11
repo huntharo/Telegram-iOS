@@ -58,6 +58,16 @@ private func siriLog(_ message: String) {
     NSLog("[SiriIntents] %@", message)
 }
 
+private let sendMessageResolvableNamespaces: Set<PeerId.Namespace> = Set([
+    Namespaces.Peer.CloudUser,
+    Namespaces.Peer.CloudGroup,
+    Namespaces.Peer.CloudChannel
+])
+
+private let callResolvableNamespaces: Set<PeerId.Namespace> = Set([
+    Namespaces.Peer.CloudUser
+])
+
 @available(iOSApplicationExtension 10.0, iOS 10.0, *)
 @objc(IntentHandler)
 class IntentHandler: INExtension {
@@ -268,7 +278,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         }
     }
     
-    private func resolve(persons: [INPerson]?, with completion: @escaping ([ResolveResult]) -> Void) {
+    private func resolve(persons: [INPerson]?, allowedNamespaces: Set<PeerId.Namespace>, with completion: @escaping ([ResolveResult]) -> Void) {
         if let appGroupUrl = self.appGroupUrl {
             let rootPath = rootPathForBasePath(appGroupUrl.path)
             if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
@@ -307,7 +317,11 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         
         var allPersonsAlreadyMatched = true
         for person in filteredPersons {
-            if !(person.customIdentifier ?? "").hasPrefix("tg") {
+            guard let customIdentifier = person.customIdentifier, customIdentifier.hasPrefix("tg"), let peerIdValue = Int64(String(customIdentifier[customIdentifier.index(customIdentifier.startIndex, offsetBy: 2)...])) else {
+                allPersonsAlreadyMatched = false
+                break
+            }
+            if !allowedNamespaces.contains(PeerId(peerIdValue).namespace) {
                 allPersonsAlreadyMatched = false
                 break
             }
@@ -339,9 +353,9 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         |> mapToSignal { matchedContacts in
             return account
             |> castError(IntentContactsError.self)
-            |> mapToSignal { account -> Signal<[(String, TelegramUser)], IntentContactsError> in
+            |> mapToSignal { account -> Signal<[(String, Peer)], IntentContactsError> in
                 if let account = account {
-                    return matchingCloudContacts(postbox: account.postbox, contacts: matchedContacts)
+                    return matchingCloudContacts(postbox: account.postbox, contacts: matchedContacts, allowedNamespaces: allowedNamespaces)
                     |> castError(IntentContactsError.self)
                 } else {
                     return .fail(.generic)
@@ -350,14 +364,16 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         }
         self.resolvePersonsDisposable.set((signal
         |> deliverOnMainQueue).start(next: { peers in
+            siriLog("resolve contacts matched count=\(peers.count) allowedNamespaces=\(allowedNamespaces.map { $0._internalGetInt32Value() }) peerIds=\(peers.map { $0.1.id.toInt64() })")
             if peers.isEmpty {
                 completion([.noResult])
             } else if peers.count == 1 {
-                completion(peers.map { .success(personWithUser(stableId: $0, user: $1)) })
+                completion(peers.map { .success(personWithPeer(stableId: $0, peer: $1)) })
             } else {
-                completion([.disambiguation(peers.map { (personWithUser(stableId: $0, user: $1)) })])
+                completion([.disambiguation(peers.map { personWithPeer(stableId: $0, peer: $1) })])
             }
         }, error: { error in
+            siriLog("resolve contacts failed")
             completion([.skip])
         }))
     }
@@ -369,7 +385,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             completion([INPersonResolutionResult.notRequired()])
             return
         }
-        self.resolve(persons: intent.recipients, with: { result in
+        self.resolve(persons: intent.recipients, allowedNamespaces: sendMessageResolvableNamespaces, with: { result in
             completion(result.map { $0.personResolutionResult })
         })
     }
@@ -445,7 +461,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
                 completion([INSendMessageRecipientResolutionResult.notRequired()])
                 return
             }
-            self.resolve(persons: intent.recipients, with: { result in
+            self.resolve(persons: intent.recipients, allowedNamespaces: sendMessageResolvableNamespaces, with: { result in
                 completion(result.map { $0.sendMessageRecipientResulutionResult })
             })
         }
@@ -715,7 +731,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             completion([INStartCallContactResolutionResult.notRequired()])
             return
         }
-        self.resolve(persons: intent.contacts, with: { result in
+        self.resolve(persons: intent.contacts, allowedNamespaces: callResolvableNamespaces, with: { result in
             completion(result.map { $0.contactResolutionResult })
         })
     }
