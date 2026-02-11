@@ -89,6 +89,7 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                 |> take(1)
                 |> mapToSignal { sharedData -> Signal<[(Peer, SendMessageIntentSubject)], NoError> in
                     let settings = sharedData.entries[ApplicationSpecificSharedDataKeys.intentsSettings]?.get(IntentsSettings.self) ?? IntentsSettings.defaultSettings
+                    intentsLog("settings contacts=\(settings.contacts) private=\(settings.privateChats) saved=\(settings.savedMessages) groups=\(settings.groups) onlyShared=\(settings.onlyShared)")
                     if let accountId = settings.account, accountId != account.peerId {
                         intentsLog("donation skipped: different selected account")
                         return .single([])
@@ -149,6 +150,7 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                     return resolvedPeerIds
                     |> mapToSignal { resolvedPeerIds -> Signal<[(Peer, SendMessageIntentSubject)], NoError> in
                         intentsLog("classifying resolvedPeerIds count=\(resolvedPeerIds.count) preview=\(Array(resolvedPeerIds.prefix(20)).map { $0.toInt64() })")
+                        let explicitPeerIds = Set(peerIds)
                         return TelegramEngine(account: account).data.get(
                             EngineDataMap(resolvedPeerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init)),
                             EngineDataMap(resolvedPeerIds.map(TelegramEngine.EngineData.Item.Peer.IsContact.init)),
@@ -167,35 +169,36 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                                     if chatListGroup == .archive {
                                         continue
                                     }
+                                    let isExplicitPeer = explicitPeerIds.contains(peerId)
                                     if peerId.namespace == Namespaces.Peer.CloudUser {
                                         if peerId == account.peerId {
-                                            if !settings.savedMessages {
+                                            if !settings.savedMessages && !isExplicitPeer {
                                                 continue
                                             }
                                             subject = .savedMessages
                                             savedMessagesCount += 1
                                         } else if let isContact = isContactMap[peerId], isContact {
-                                            if !settings.contacts {
+                                            if !settings.contacts && !isExplicitPeer {
                                                 continue
                                             }
                                             subject = .contact
                                             contactsCount += 1
                                         } else {
-                                            if !settings.privateChats {
+                                            if !settings.privateChats && !isExplicitPeer {
                                                 continue
                                             }
                                             subject = .privateChat
                                             privateChatsCount += 1
                                         }
                                     } else if peerId.namespace == Namespaces.Peer.CloudGroup {
-                                        if !settings.groups {
+                                        if !settings.groups && !isExplicitPeer {
                                             continue
                                         }
                                         subject = .group
                                         groupsCount += 1
                                     } else if case let .channel(peer) = peer {
                                         if case .group = peer.info {
-                                            if !settings.groups {
+                                            if !settings.groups && !isExplicitPeer {
                                                 continue
                                             }
                                             subject = .group

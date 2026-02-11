@@ -68,6 +68,16 @@ private let callResolvableNamespaces: Set<PeerId.Namespace> = Set([
     Namespaces.Peer.CloudUser
 ])
 
+private func parseTelegramCustomIdentifier(_ customIdentifier: String?) -> PeerId? {
+    guard let customIdentifier = customIdentifier, customIdentifier.hasPrefix("tg") else {
+        return nil
+    }
+    guard let peerIdValue = Int64(String(customIdentifier[customIdentifier.index(customIdentifier.startIndex, offsetBy: 2)...])) else {
+        return nil
+    }
+    return PeerId(peerIdValue)
+}
+
 @available(iOSApplicationExtension 10.0, iOS 10.0, *)
 @objc(IntentHandler)
 class IntentHandler: INExtension {
@@ -295,6 +305,10 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         
         var filteredPersons: [INPerson] = []
         for person in initialPersons {
+            if parseTelegramCustomIdentifier(person.customIdentifier) != nil {
+                filteredPersons.append(person)
+            }
+            
             if let contactIdentifier = person.contactIdentifier, !contactIdentifier.isEmpty {
                 filteredPersons.append(person)
             }
@@ -302,6 +316,9 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             if #available(iOSApplicationExtension 10.3, iOS 10.3, *) {
                 if let siriMatches = person.siriMatches {
                     for match in siriMatches {
+                        if parseTelegramCustomIdentifier(match.customIdentifier) != nil {
+                            filteredPersons.append(match)
+                        }
                         if let contactIdentifier = match.contactIdentifier, !contactIdentifier.isEmpty {
                             filteredPersons.append(match)
                         }
@@ -317,11 +334,11 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         
         var allPersonsAlreadyMatched = true
         for person in filteredPersons {
-            guard let customIdentifier = person.customIdentifier, customIdentifier.hasPrefix("tg"), let peerIdValue = Int64(String(customIdentifier[customIdentifier.index(customIdentifier.startIndex, offsetBy: 2)...])) else {
+            guard let peerId = parseTelegramCustomIdentifier(person.customIdentifier) else {
                 allPersonsAlreadyMatched = false
                 break
             }
-            if !allowedNamespaces.contains(PeerId(peerIdValue).namespace) {
+            if !allowedNamespaces.contains(peerId.namespace) {
                 allPersonsAlreadyMatched = false
                 break
             }
@@ -527,17 +544,11 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
                 siriLog("handle failed because no account")
                 return .fail(.generic)
             }
-            guard let recipient = intent.recipients?.first, let customIdentifier = recipient.customIdentifier, customIdentifier.hasPrefix("tg") else {
+            guard let recipient = intent.recipients?.first, let peerId = parseTelegramCustomIdentifier(recipient.customIdentifier) else {
                 siriLog("handle failed because recipient customIdentifier missing/invalid")
                 return .fail(.generic)
             }
-            
-            guard let peerIdValue = Int64(String(customIdentifier[customIdentifier.index(customIdentifier.startIndex, offsetBy: 2)...])) else {
-                siriLog("handle failed because peerId parse failed from customIdentifier=\(customIdentifier)")
-                return .fail(.generic)
-            }
-            
-            let peerId = PeerId(peerIdValue)
+
             if peerId.namespace == Namespaces.Peer.SecretChat {
                 siriLog("handle failed because secret chat namespace")
                 return .fail(.generic)
