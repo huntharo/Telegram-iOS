@@ -57,6 +57,9 @@ public enum SendMessageIntentSubject: CaseIterable {
 
 public func donateSendMessageIntent(account: Account, sharedContext: SharedAccountContext, intentContext: SendMessageIntentContext, peerIds: [PeerId]) {
     if #available(iOSApplicationExtension 13.2, iOS 13.2, *) {
+        let additionalRecentGroupsLimit = 20
+        let additionalRecentChatsScanCount = 200
+        
         let _ = (sharedContext.accountManager.transaction { transaction -> Bool in
             if case .none = transaction.getAccessChallengeData() {
                 return true
@@ -77,61 +80,110 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
                         return .single([])
                     }
                     
-                    return TelegramEngine(account: account).data.get(
-                        EngineDataMap(peerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init)),
-                        EngineDataMap(peerIds.map(TelegramEngine.EngineData.Item.Peer.IsContact.init)),
-                        EngineDataMap(peerIds.map(TelegramEngine.EngineData.Item.Messages.ChatListGroup.init))
-                    )
-                    |> map { peerMap, isContactMap, chatListGroupMap -> [(Peer, SendMessageIntentSubject)] in
-                        var peers: [(Peer, SendMessageIntentSubject)] = []
-                        for peerId in peerIds {
-                            if peerId.namespace != Namespaces.Peer.SecretChat, let maybePeer = peerMap[peerId], let peer = maybePeer {
-                                var subject: SendMessageIntentSubject?
-                                let chatListGroup = chatListGroupMap[peerId]
-                                if chatListGroup == .archive {
+                    let resolvedPeerIds: Signal<[PeerId], NoError>
+                    if settings.groups {
+                        resolvedPeerIds = account.postbox.transaction { transaction -> [PeerId] in
+                            var result: [PeerId] = []
+                            var resultSet = Set<PeerId>()
+                            
+                            for peerId in peerIds {
+                                if resultSet.insert(peerId).inserted {
+                                    result.append(peerId)
+                                }
+                            }
+                            
+                            var addedGroupCount = 0
+                            for renderedPeer in transaction.getTopChatListEntries(groupId: .root, count: additionalRecentChatsScanCount) {
+                                guard let peer = renderedPeer.peer, !peer.isDeleted, !(peer is TelegramSecretChat) else {
                                     continue
                                 }
-                                if peerId.namespace == Namespaces.Peer.CloudUser {
-                                    if peerId == account.peerId {
-                                        if !settings.savedMessages {
-                                            continue
-                                        }
-                                        subject = .savedMessages
-                                    } else if let isContact = isContactMap[peerId], isContact {
-                                        if !settings.contacts {
-                                            continue
-                                        }
-                                        subject = .contact
-                                    } else {
-                                        if !settings.privateChats {
-                                            continue
-                                        }
-                                        subject = .privateChat
+                                
+                                let isGroup: Bool
+                                if peer.id.namespace == Namespaces.Peer.CloudGroup {
+                                    isGroup = true
+                                } else if let channel = peer as? TelegramChannel, case .group = channel.info {
+                                    isGroup = true
+                                } else {
+                                    isGroup = false
+                                }
+                                
+                                if !isGroup {
+                                    continue
+                                }
+                                
+                                if resultSet.insert(peer.id).inserted {
+                                    result.append(peer.id)
+                                    addedGroupCount += 1
+                                    if addedGroupCount >= additionalRecentGroupsLimit {
+                                        break
                                     }
-                                } else if peerId.namespace == Namespaces.Peer.CloudGroup {
-                                    if !settings.groups {
-                                         continue
+                                }
+                            }
+                            
+                            return result
+                        }
+                    } else {
+                        resolvedPeerIds = .single(peerIds)
+                    }
+                    
+                    return resolvedPeerIds
+                    |> mapToSignal { resolvedPeerIds -> Signal<[(Peer, SendMessageIntentSubject)], NoError> in
+                        return TelegramEngine(account: account).data.get(
+                            EngineDataMap(resolvedPeerIds.map(TelegramEngine.EngineData.Item.Peer.Peer.init)),
+                            EngineDataMap(resolvedPeerIds.map(TelegramEngine.EngineData.Item.Peer.IsContact.init)),
+                            EngineDataMap(resolvedPeerIds.map(TelegramEngine.EngineData.Item.Messages.ChatListGroup.init))
+                        )
+                        |> map { peerMap, isContactMap, chatListGroupMap -> [(Peer, SendMessageIntentSubject)] in
+                            var peers: [(Peer, SendMessageIntentSubject)] = []
+                            for peerId in resolvedPeerIds {
+                                if peerId.namespace != Namespaces.Peer.SecretChat, let maybePeer = peerMap[peerId], let peer = maybePeer {
+                                    var subject: SendMessageIntentSubject?
+                                    let chatListGroup = chatListGroupMap[peerId]
+                                    if chatListGroup == .archive {
+                                        continue
                                     }
-                                    subject = .group
-                                } else if case let .channel(peer) = peer {
-                                    if case .group = peer.info {
+                                    if peerId.namespace == Namespaces.Peer.CloudUser {
+                                        if peerId == account.peerId {
+                                            if !settings.savedMessages {
+                                                continue
+                                            }
+                                            subject = .savedMessages
+                                        } else if let isContact = isContactMap[peerId], isContact {
+                                            if !settings.contacts {
+                                                continue
+                                            }
+                                            subject = .contact
+                                        } else {
+                                            if !settings.privateChats {
+                                                continue
+                                            }
+                                            subject = .privateChat
+                                        }
+                                    } else if peerId.namespace == Namespaces.Peer.CloudGroup {
                                         if !settings.groups {
                                             continue
                                         }
                                         subject = .group
+                                    } else if case let .channel(peer) = peer {
+                                        if case .group = peer.info {
+                                            if !settings.groups {
+                                                continue
+                                            }
+                                            subject = .group
+                                        } else {
+                                            continue
+                                        }
                                     } else {
                                         continue
                                     }
-                                } else {
-                                    continue
-                                }
-                                
-                                if let subject = subject {
-                                    peers.append((peer._asPeer(), subject))
+                                    
+                                    if let subject = subject {
+                                        peers.append((peer._asPeer(), subject))
+                                    }
                                 }
                             }
+                            return peers
                         }
-                        return peers
                     }
                 }
                 |> mapToSignal { peers -> Signal<[(Peer, SendMessageIntentSubject, UIImage?)], NoError> in

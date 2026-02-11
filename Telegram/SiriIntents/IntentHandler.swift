@@ -378,18 +378,30 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             }
         }
         
-        if let peerId = intent.conversationIdentifier.flatMap(Int64.init) {
+        let conversationPeerId: Int64? = {
+            if let value = intent.conversationIdentifier {
+                if let peerId = Int64(value) {
+                    return peerId
+                }
+                if value.hasPrefix("tg"), let peerId = Int64(value.dropFirst(2)) {
+                    return peerId
+                }
+            }
+            return nil
+        }()
+        
+        if let peerId = conversationPeerId {
             let account = self.accountPromise.get()
             
             let signal = account
             |> castError(IntentHandlingError.self)
             |> mapToSignal { account -> Signal<INPerson?, IntentHandlingError> in
                 if let account = account {
-                    return matchingCloudContact(postbox: account.postbox, peerId: PeerId(peerId))
+                    return matchingCloudPeer(postbox: account.postbox, peerId: PeerId(peerId))
                     |> castError(IntentHandlingError.self)
-                    |> map { user -> INPerson? in
-                        if let user = user {
-                            return personWithUser(stableId: "tg\(peerId)", user: user)
+                    |> map { peer -> INPerson? in
+                        if let peer = peer {
+                            return personWithPeer(stableId: "tg\(peerId)", peer: peer)
                         } else {
                             return nil
                         }
@@ -486,7 +498,10 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             }
             
             let peerId = PeerId(peerIdValue)
-            if peerId.namespace != Namespaces.Peer.CloudUser {
+            if peerId.namespace == Namespaces.Peer.SecretChat {
+                return .fail(.generic)
+            }
+            if peerId.namespace != Namespaces.Peer.CloudUser && peerId.namespace != Namespaces.Peer.CloudGroup && peerId.namespace != Namespaces.Peer.CloudChannel {
                 return .fail(.generic)
             }
             

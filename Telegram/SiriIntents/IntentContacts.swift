@@ -146,6 +146,12 @@ func matchingCloudContact(postbox: Postbox, peerId: PeerId) -> Signal<TelegramUs
     }
 }
 
+func matchingCloudPeer(postbox: Postbox, peerId: PeerId) -> Signal<Peer?, NoError> {
+    return postbox.transaction { transaction -> Peer? in
+        return transaction.getPeer(peerId)
+    }
+}
+
 @available(iOSApplicationExtension 10.0, iOS 10.0, *)
 func personWithUser(stableId: String, user: TelegramUser) -> INPerson {
     var nameComponents = PersonNameComponents()
@@ -161,4 +167,17 @@ func personWithUser(stableId: String, user: TelegramUser) -> INPerson {
     }
     
     return INPerson(personHandle: personHandle, nameComponents: nameComponents, displayName: user.debugDisplayTitle, image: nil, contactIdentifier: stableId, customIdentifier: "tg\(user.id.toInt64())")
+}
+
+@available(iOSApplicationExtension 10.0, iOS 10.0, *)
+func personWithPeer(stableId: String, peer: Peer) -> INPerson {
+    if let user = peer as? TelegramUser {
+        return personWithUser(stableId: stableId, user: user)
+    }
+    
+    var nameComponents = PersonNameComponents()
+    let displayName = peer.debugDisplayTitle
+    nameComponents.givenName = displayName
+    let personHandle = INPersonHandle(value: displayName, type: .unknown)
+    return INPerson(personHandle: personHandle, nameComponents: nameComponents, displayName: displayName, image: nil, contactIdentifier: stableId, customIdentifier: "tg\(peer.id.toInt64())")
 }
