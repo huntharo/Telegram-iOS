@@ -78,6 +78,28 @@ private func parseTelegramCustomIdentifier(_ customIdentifier: String?) -> PeerI
     return PeerId(peerIdValue)
 }
 
+private func collectRecipientNames(_ persons: [INPerson]?) -> [String] {
+    guard let persons else {
+        return []
+    }
+    var result: [String] = []
+    for person in persons {
+        if !person.displayName.isEmpty {
+            result.append(person.displayName)
+        }
+        if #available(iOSApplicationExtension 10.3, iOS 10.3, *) {
+            if let siriMatches = person.siriMatches {
+                for match in siriMatches {
+                    if !match.displayName.isEmpty {
+                        result.append(match.displayName)
+                    }
+                }
+            }
+        }
+    }
+    return result
+}
+
 @available(iOSApplicationExtension 10.0, iOS 10.0, *)
 @objc(IntentHandler)
 class IntentHandler: INExtension {
@@ -288,7 +310,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         }
     }
     
-    private func resolve(persons: [INPerson]?, allowedNamespaces: Set<PeerId.Namespace>, with completion: @escaping ([ResolveResult]) -> Void) {
+    private func resolve(persons: [INPerson]?, allowedNamespaces: Set<PeerId.Namespace>, extraNames: [String] = [], with completion: @escaping ([ResolveResult]) -> Void) {
         if let appGroupUrl = self.appGroupUrl {
             let rootPath = rootPathForBasePath(appGroupUrl.path)
             if let data = try? Data(contentsOf: URL(fileURLWithPath: appLockStatePath(rootPath: rootPath))), let state = try? JSONDecoder().decode(LockState.self, from: data), isAppLocked(state: state) {
@@ -298,9 +320,14 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         }
         
         let account = self.accountPromise.get()
-        guard let initialPersons = persons, !initialPersons.isEmpty else {
+        let initialPersons = persons ?? []
+        let recipientNames = Array(Set((collectRecipientNames(persons) + extraNames).filter { !$0.isEmpty }))
+        guard !initialPersons.isEmpty || !recipientNames.isEmpty else {
             completion([.needsValue])
             return
+        }
+        if initialPersons.isEmpty {
+            siriLog("resolve no recipients provided by Siri; using name-only lookup names=\(recipientNames)")
         }
         
         var filteredPersons: [INPerson] = []
@@ -328,7 +355,31 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         }
         
         if filteredPersons.isEmpty {
-            completion([.noResult])
+            siriLog("resolve contacts no contact/custom matches; trying name fallback names=\(recipientNames)")
+            let signal = account
+            |> castError(IntentContactsError.self)
+            |> mapToSignal { account -> Signal<[Peer], IntentContactsError> in
+                if let account = account {
+                    return matchingCloudPeersByName(postbox: account.postbox, names: recipientNames, allowedNamespaces: allowedNamespaces)
+                    |> castError(IntentContactsError.self)
+                } else {
+                    return .fail(.generic)
+                }
+            }
+            self.resolvePersonsDisposable.set((signal
+            |> deliverOnMainQueue).start(next: { peers in
+                siriLog("resolve name fallback matched count=\(peers.count) names=\(recipientNames) peerIds=\(peers.map { $0.id.toInt64() })")
+                if peers.isEmpty {
+                    completion([.noResult])
+                } else if peers.count == 1 {
+                    completion(peers.map { .success(personWithPeer(stableId: "tg\($0.id.toInt64())", peer: $0)) })
+                } else {
+                    completion([.disambiguation(peers.map { personWithPeer(stableId: "tg\($0.id.toInt64())", peer: $0) })])
+                }
+            }, error: { _ in
+                siriLog("resolve name fallback failed")
+                completion([.skip])
+            }))
             return
         }
         
@@ -383,7 +434,30 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
         |> deliverOnMainQueue).start(next: { peers in
             siriLog("resolve contacts matched count=\(peers.count) allowedNamespaces=\(allowedNamespaces.map { $0._internalGetInt32Value() }) peerIds=\(peers.map { $0.1.id.toInt64() })")
             if peers.isEmpty {
-                completion([.noResult])
+                let nameSignal = account
+                |> castError(IntentContactsError.self)
+                |> mapToSignal { account -> Signal<[Peer], IntentContactsError> in
+                    if let account = account {
+                        return matchingCloudPeersByName(postbox: account.postbox, names: recipientNames, allowedNamespaces: allowedNamespaces)
+                        |> castError(IntentContactsError.self)
+                    } else {
+                        return .fail(.generic)
+                    }
+                }
+                self.resolvePersonsDisposable.set((nameSignal
+                |> deliverOnMainQueue).start(next: { peers in
+                    siriLog("resolve contacts secondary name fallback matched count=\(peers.count) names=\(recipientNames) peerIds=\(peers.map { $0.id.toInt64() })")
+                    if peers.isEmpty {
+                        completion([.noResult])
+                    } else if peers.count == 1 {
+                        completion(peers.map { .success(personWithPeer(stableId: "tg\($0.id.toInt64())", peer: $0)) })
+                    } else {
+                        completion([.disambiguation(peers.map { personWithPeer(stableId: "tg\($0.id.toInt64())", peer: $0) })])
+                    }
+                }, error: { _ in
+                    siriLog("resolve contacts secondary name fallback failed")
+                    completion([.skip])
+                }))
             } else if peers.count == 1 {
                 completion(peers.map { .success(personWithPeer(stableId: $0, peer: $1)) })
             } else {
@@ -473,6 +547,8 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             }))
         } else {
             siriLog("resolveRecipients falling back to contacts-based resolution")
+            let speakableGroupName = intent.speakableGroupName?.spokenPhrase
+            siriLog("resolveRecipients fallback speakableGroupName=\(speakableGroupName ?? "<nil>") serviceName=\(intent.serviceName ?? "<nil>")")
             if let recipients = intent.recipients {
                 let recipientDebug = recipients.map { recipient -> String in
                     return "display=\(recipient.displayName) custom=\(recipient.customIdentifier ?? "<nil>") contact=\(recipient.contactIdentifier ?? "<nil>")"
@@ -486,7 +562,7 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
                 completion([INSendMessageRecipientResolutionResult.notRequired()])
                 return
             }
-            self.resolve(persons: intent.recipients, allowedNamespaces: sendMessageResolvableNamespaces, with: { result in
+            self.resolve(persons: intent.recipients, allowedNamespaces: sendMessageResolvableNamespaces, extraNames: [speakableGroupName].compactMap { $0 }, with: { result in
                 completion(result.map { $0.sendMessageRecipientResulutionResult })
             })
         }

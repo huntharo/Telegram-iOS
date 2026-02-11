@@ -133,6 +133,12 @@ private func matchPhoneNumbers(_ lhs: String, _ rhs: String) -> Bool {
     }
 }
 
+private func normalizedPeerLookupName(_ value: String) -> String {
+    return value
+    .folding(options: [.diacriticInsensitive, .caseInsensitive], locale: .current)
+    .trimmingCharacters(in: .whitespacesAndNewlines)
+}
+
 func matchingCloudContacts(postbox: Postbox, contacts: [MatchingDeviceContact], allowedNamespaces: Set<PeerId.Namespace>) -> Signal<[(String, Peer)], NoError> {
     return postbox.transaction { transaction -> [(String, Peer)] in
         var result: [(String, Peer)] = []
@@ -172,6 +178,49 @@ func matchingCloudContacts(postbox: Postbox, contacts: [MatchingDeviceContact], 
                 }
             }
         }
+        return result
+    }
+}
+
+func matchingCloudPeersByName(postbox: Postbox, names: [String], allowedNamespaces: Set<PeerId.Namespace>, limit: Int = 8) -> Signal<[Peer], NoError> {
+    return postbox.transaction { transaction -> [Peer] in
+        let normalizedNames = Set(names.map(normalizedPeerLookupName).filter { !$0.isEmpty })
+        guard !normalizedNames.isEmpty else {
+            return []
+        }
+        
+        var result: [Peer] = []
+        var resultPeerIds = Set<PeerId>()
+        
+        func appendIfMatches(_ peer: Peer) {
+            guard allowedNamespaces.contains(peer.id.namespace), !peer.isDeleted else {
+                return
+            }
+            let normalizedTitle = normalizedPeerLookupName(peer.debugDisplayTitle)
+            guard normalizedNames.contains(normalizedTitle) else {
+                return
+            }
+            if resultPeerIds.insert(peer.id).inserted {
+                result.append(peer)
+            }
+        }
+        
+        for peerId in transaction.getContactPeerIds() {
+            if let peer = transaction.getPeer(peerId) {
+                appendIfMatches(peer)
+                if result.count >= limit {
+                    return result
+                }
+            }
+        }
+        
+        for chatPeer in transaction.getChatListPeers(groupId: .root, filterPredicate: nil, additionalFilter: nil) {
+            appendIfMatches(chatPeer)
+            if result.count >= limit {
+                return result
+            }
+        }
+        
         return result
     }
 }
