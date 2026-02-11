@@ -208,7 +208,7 @@ private let phonebookUsernamePrefix = "https://t.me/" + phonebookUsernamePathPre
 
 public extension DeviceContactUrlData {
     convenience init(appProfile: EnginePeer.Id) {
-        self.init(label: "Telegram", value: "\(phonebookUsernamePrefix)\(appProfile.id._internalGetInt64Value())")
+        self.init(label: "Telegram", value: "\(phonebookUsernamePrefix)\(appProfile.toInt64())")
     }
 }
 
@@ -217,10 +217,27 @@ public func parseAppSpecificContactReference(_ value: String) -> EnginePeer.Id? 
         return nil
     }
     let idString = String(value[value.index(value.startIndex, offsetBy: phonebookUsernamePrefix.count)...])
-    if let id = Int64(idString) {
-        return EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(id))
+    guard let rawValue = Int64(idString) else {
+        return nil
     }
-    return nil
+    
+    // Bot API channel/supergroup ids are formatted as -100<channelId>.
+    if idString.hasPrefix("-100"), let channelId = Int64(idString.dropFirst(4)), channelId > 0 {
+        return EnginePeer.Id(namespace: Namespaces.Peer.CloudChannel, id: EnginePeer.Id.Id._internalFromInt64Value(channelId))
+    }
+    
+    // Bot API basic group ids are negative.
+    if rawValue < 0 {
+        return EnginePeer.Id(namespace: Namespaces.Peer.CloudGroup, id: EnginePeer.Id.Id._internalFromInt64Value(-rawValue))
+    }
+    
+    // Accept fully encoded PeerId Int64 values and legacy user-only ids.
+    let decodedPeerId = EnginePeer.Id(rawValue)
+    if decodedPeerId.namespace == Namespaces.Peer.CloudUser || decodedPeerId.namespace == Namespaces.Peer.CloudGroup || decodedPeerId.namespace == Namespaces.Peer.CloudChannel {
+        return decodedPeerId
+    } else {
+        return EnginePeer.Id(namespace: Namespaces.Peer.CloudUser, id: EnginePeer.Id.Id._internalFromInt64Value(rawValue))
+    }
 }
 
 public final class DeviceContactBasicData: Equatable {
