@@ -309,14 +309,59 @@ public func donateSendMessageIntent(account: Account, sharedContext: SharedAccou
     }
 }
 
+public func donateStartupRecentGroupSendMessageIntents(account: Account, sharedContext: SharedAccountContext, maxCount: Int = 20, scanCount: Int = 200) {
+    if #available(iOSApplicationExtension 13.2, iOS 13.2, *) {
+        let _ = (account.postbox.transaction { transaction -> [PeerId] in
+            var result: [PeerId] = []
+            var seen = Set<PeerId>()
+            
+            for renderedPeer in transaction.getTopChatListEntries(groupId: .root, count: scanCount) {
+                guard let peer = renderedPeer.peer, !peer.isDeleted, !(peer is TelegramSecretChat) else {
+                    continue
+                }
+                
+                let isGroup: Bool
+                if peer.id.namespace == Namespaces.Peer.CloudGroup {
+                    isGroup = true
+                } else if let channel = peer as? TelegramChannel, case .group = channel.info {
+                    isGroup = true
+                } else {
+                    isGroup = false
+                }
+                
+                if !isGroup {
+                    continue
+                }
+                
+                if seen.insert(peer.id).inserted {
+                    result.append(peer.id)
+                    if result.count >= maxCount {
+                        break
+                    }
+                }
+            }
+            
+            return result
+        }
+        |> deliverOnMainQueue).start(next: { peerIds in
+            intentsLog("startup donation candidates groups=\(peerIds.count) preview=\(Array(peerIds.prefix(20)).map { $0.toInt64() })")
+            if !peerIds.isEmpty {
+                donateSendMessageIntent(account: account, sharedContext: sharedContext, intentContext: .chat, peerIds: peerIds)
+            }
+        })
+    }
+}
+
 public func deleteSendMessageIntents(peerId: PeerId) {
     if #available(iOS 10.0, *) {
+        intentsLog("deleteSendMessageIntents peerId=\(peerId.toInt64())")
         INInteraction.delete(with: "sendMessage_\(peerId.toInt64())")
     }
 }
 
 public func deleteAllSendMessageIntents() {
     if #available(iOS 10.0, *) {
+        intentsLog("deleteAllSendMessageIntents")
         INInteraction.deleteAll()
     }
 }

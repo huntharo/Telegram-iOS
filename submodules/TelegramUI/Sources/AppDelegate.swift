@@ -1242,6 +1242,13 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
                     self.registerForNotifications(context: context.context, authorize: authorizeNotifications)
                     
                     self.resetIntentsIfNeeded(context: context.context)
+                    let contextAccountId = context.context.account.id
+                    Queue.mainQueue().after(1.5, { [weak self] in
+                        guard let self, let currentContext = self.contextValue, currentContext.context.account.id == contextAccountId else {
+                            return
+                        }
+                        donateStartupRecentGroupSendMessageIntents(account: currentContext.context.account, sharedContext: currentContext.context.sharedContext)
+                    })
                 }))
             } else {
                 self.mainWindow.viewController = nil
@@ -3021,7 +3028,7 @@ private func extractAccountManagerState(records: AccountRecordsView<TelegramAcco
             if !settings.initiallyReset || settings.account == nil {
                 if #available(iOS 10.0, *) {
                     Queue.mainQueue().async {
-                        INInteraction.deleteAll()
+                        deleteAllSendMessageIntents()
                     }
                 }
                 transaction.updateSharedData(ApplicationSpecificSharedDataKeys.intentsSettings, { _ in

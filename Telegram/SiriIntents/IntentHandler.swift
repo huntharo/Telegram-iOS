@@ -473,6 +473,14 @@ class DefaultIntentHandler: INExtension, INSendMessageIntentHandling, INSearchFo
             }))
         } else {
             siriLog("resolveRecipients falling back to contacts-based resolution")
+            if let recipients = intent.recipients {
+                let recipientDebug = recipients.map { recipient -> String in
+                    return "display=\(recipient.displayName) custom=\(recipient.customIdentifier ?? "<nil>") contact=\(recipient.contactIdentifier ?? "<nil>")"
+                }
+                siriLog("resolveRecipients fallback recipients=\(recipientDebug)")
+            } else {
+                siriLog("resolveRecipients fallback recipients=<nil>")
+            }
             guard CNContactStore.authorizationStatus(for: .contacts) == .authorized else {
                 siriLog("resolveRecipients contact fallback skipped, contacts not authorized")
                 completion([INSendMessageRecipientResolutionResult.notRequired()])
